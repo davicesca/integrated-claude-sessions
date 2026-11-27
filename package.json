@@ -1,0 +1,22 @@
+{
+  "name": "claude-sessoes",
+  "version": "0.1.0",
+  "description": "Diagnóstico, mover e trazer sessões do Claude Desktop (aba Code) entre contas no mesmo computador, com cópia de segurança e desfazer.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/davicesca/integrated-claude-sessions.git"
+  },
+  "homepage": "https://github.com/davicesca/integrated-claude-sessions#readme",
+  "type": "module",
+  "bin": {
+    "claude-sessoes": "bin/claude-sessoes.js"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT",
+  "private": true
+}
