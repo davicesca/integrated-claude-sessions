@@ -16,22 +16,64 @@ export function isDesktopProcess(line, platform = process.platform) {
   return (DESKTOP[platform] ?? DESKTOP.linux).test(line);
 }
 
+// Cada linha: id do processo, tab, caminho e linha de comando.
 const PS_SCRIPT =
-  "Get-CimInstance Win32_Process -Filter \"Name='claude.exe'\" | ForEach-Object { [string]$_.ExecutablePath + ' ' + [string]$_.CommandLine }";
+  "Get-CimInstance Win32_Process -Filter \"Name='claude.exe'\" | ForEach-Object { [string]$_.ProcessId + [char]9 + [string]$_.ExecutablePath + ' ' + [string]$_.CommandLine }";
 
-/** @returns {{running: boolean|null, detail?: string}} null quando não deu para verificar */
+/**
+ * Lê a lista de processos. O processo principal é o do app sem "--type=": a vigia espera ele fechar.
+ * @returns {{running: boolean, mainPid: number|null}}
+ */
+export function parseProcessList(stdout, platform = process.platform) {
+  let running = false;
+  let mainPid = null;
+  for (const raw of stdout.split(/\r?\n/)) {
+    const l = raw.trim();
+    if (!l) continue;
+    const tab = l.indexOf('\t');
+    const pid = tab > 0 ? Number(l.slice(0, tab)) : NaN;
+    const rest = tab > 0 ? l.slice(tab + 1) : l;
+    if (!isDesktopProcess(rest, platform)) continue;
+    running = true;
+    if (mainPid === null && Number.isInteger(pid) && pid > 0 && !/\s--type=/.test(rest)) mainPid = pid;
+  }
+  return { running, mainPid };
+}
+
+/** @returns {{running: boolean|null, mainPid?: number|null, detail?: string}} running null quando não deu para verificar */
 export function desktopAppState({ platform = process.platform, env = process.env } = {}) {
   let r;
   if (platform === 'win32') {
-    const ps = env.SystemRoot ? path.join(env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : 'powershell.exe';
     const encoded = Buffer.from(PS_SCRIPT, 'utf16le').toString('base64');
-    r = spawnSync(ps, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { encoding: 'utf8', timeout: 30000, windowsHide: true });
+    r = spawnSync(powershellPath(env), ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { encoding: 'utf8', timeout: 30000, windowsHide: true });
   } else {
     r = spawnSync('ps', ['-axo', 'command='], { encoding: 'utf8', timeout: 10000 });
   }
   if (r.error || r.status !== 0) return { running: null, detail: 'Não consegui ver a lista de processos.' };
-  const running = r.stdout.split(/\r?\n/).some((l) => l.trim() && isDesktopProcess(l, platform));
-  return { running };
+  return parseProcessList(r.stdout, platform);
+}
+
+/**
+ * Há algum claude.exe rodando? Pergunta barata (tasklist, sem PowerShell) que a vigia usa enquanto
+ * o app está fechado. Pode dar sim para o Claude Code; quem decide é desktopAppState.
+ */
+export function anyClaudeProcess({ platform = process.platform, env = process.env } = {}) {
+  if (platform !== 'win32') return true;
+  const exe = env.SystemRoot ? path.join(env.SystemRoot, 'System32', 'tasklist.exe') : 'tasklist.exe';
+  const r = spawnSync(exe, ['/FI', 'IMAGENAME eq claude.exe', '/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+  if (r.error || r.status !== 0) return true; // na dúvida, a verificação completa decide
+  return r.stdout.split(/\r?\n/).some((l) => /^"claude\.exe"/i.test(l.trim()));
+}
+
+/** O processo ainda existe? Não abre outro programa. */
+export function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM'; // existe, mas é de outro usuário
+  }
 }
 
 function powershellPath(env) {

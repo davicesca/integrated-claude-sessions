@@ -72,6 +72,16 @@ function mtime(p) {
   }
 }
 
+/**
+ * Pasta da própria ferramenta: cópias de segurança, relatório, log, estado da vigia e a cópia
+ * instalada pelo atalho. Fica no perfil do usuário e não em AppData de propósito: o que um
+ * programa rodando dentro do Claude Desktop da Microsoft Store cria em AppData\Local vai para
+ * uma pasta privada do app, que nada fora dele enxerga.
+ */
+export function toolHome(env = process.env, home = os.homedir()) {
+  return env.CLAUDE_SESSOES_DIR || path.join(home, '.claude-sessoes');
+}
+
 /** Pasta do Claude Code (onde ficam as conversas em projects/). */
 export function claudeConfigDir({ env = process.env, home = os.homedir(), claudeDir } = {}) {
   return claudeDir || env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');

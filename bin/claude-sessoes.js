@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // claude-sessoes: diagnóstico das sessões do Claude Desktop entre contas, e mover sessões entre elas.
-// Só "mover", "trazer", "desfazer" e "atalho" com --confirmar (ou "trazer --automatico") gravam alguma coisa.
+// Só "mover", "trazer", "desfazer", "atalho" e "vigiar" com --confirmar (ou "trazer --automatico")
+// gravam alguma coisa.
 import { fileURLToPath } from 'node:url';
 import { realpathSync, readFileSync } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { findDataDir, claudeConfigDir } from '../src/paths.js';
+import { findDataDir, claudeConfigDir, toolHome } from '../src/paths.js';
 import { loadSnapshot, loadAliases } from '../src/load.js';
 import { diagnose, DEFAULT_LARGE_MB } from '../src/checks.js';
 import {
@@ -25,8 +25,9 @@ import {
 import { planMove, planUndo, listBackups, MoveError } from '../src/move.js';
 import { planBring } from '../src/bring.js';
 import { applyActions, markUndone, writeText, appendText, ApplyError } from '../src/apply.js';
-import { desktopAppState, notify } from '../src/app.js';
+import { desktopAppState, notify, anyClaudeProcess, processAlive } from '../src/app.js';
 import { planInstall, applyInstall, readInstall, applyUninstall, windowsPlaces } from '../src/install.js';
+import { watchLoop, readWatcher, startWatcher, spawnWatcher, stopWatcher, watcherStatusFile, HEARTBEAT_MS } from '../src/watch.js';
 
 const HELP = `claude-sessoes — sessões do Claude Desktop entre contas
 
@@ -50,7 +51,11 @@ Comandos que alteram (sem --confirmar, só mostram o que fariam):
   desfazer [<id>|ultimo]
                 Sem id, lista as operações feitas. Com id, volta os arquivos ao que eram.
   atalho        Cria o atalho "Claude com sessões" (Menu Iniciar e Área de Trabalho), que roda
-                "trazer --automatico" e depois abre o Claude Desktop.
+                "trazer --automatico" e depois abre o Claude Desktop, e a vigia na
+                inicialização do Windows.
+  vigiar        Sem --confirmar, diz se a vigia está rodando. Com --confirmar, inicia a vigia:
+                ela fica esperando você sair do Claude Desktop (Sair, no ícone perto do relógio)
+                e então traz as sessões, como "trazer --automatico".
 
 Opções:
   --conta <x>       Só a conta cujo id, organização ou apelido começa com <x> (listar)
@@ -64,8 +69,9 @@ Opções:
   --automatico      Para o atalho: aplica sem perguntar se o app estiver fechado, grava um
                     relatório e mostra uma notificação; nunca impede o app de abrir (trazer)
   --inicializacao   Também abre pelo atalho quando você entra no Windows (atalho)
-  --remover         Remove o atalho e a cópia instalada (atalho)
-  --confirmar       Aplica de verdade. Exige o Claude Desktop fechado (menos para atalho)
+  --remover         Remove o atalho, a vigia e a cópia instalada (atalho)
+  --parar           Para a vigia (vigiar --confirmar --parar)
+  --confirmar       Aplica de verdade. Exige o Claude Desktop fechado (menos para atalho e vigiar)
   --ignorar-app     Não verifica se o app está aberto (só se a verificação errar)
   --json            Saída em JSON
   --dados <pasta>   Pasta de dados do Claude Desktop (detectada sozinha)
@@ -97,6 +103,9 @@ const COMMANDS = {
   undo: 'desfazer',
   atalho: 'atalho',
   shortcut: 'atalho',
+  vigiar: 'vigiar',
+  vigia: 'vigiar',
+  watch: 'vigiar',
 };
 const TAKES_ARG = new Set(['mover', 'desfazer']);
 
@@ -120,6 +129,8 @@ export function parseArgs(argv) {
     '--inicializacao': 'startup',
     '--inicialização': 'startup',
     '--remover': 'remove',
+    '--parar': 'stop',
+    '--em-segundo-plano': 'background', // interno: é o processo da vigia
   };
   let commandSet = false;
   for (let i = 0; i < argv.length; i++) {
@@ -152,12 +163,11 @@ export function parseArgs(argv) {
     if (!opts.to) throw new Error('Diga para qual conta: --para <conta>');
   }
   if (opts.auto && opts.command !== 'trazer') throw new Error('--automatico só vale para "trazer".');
+  if ((opts.stop || opts.background) && opts.command !== 'vigiar') throw new Error('--parar e --em-segundo-plano só valem para "vigiar".');
   return opts;
 }
 
-function toolHome(env) {
-  return env.CLAUDE_SESSOES_DIR || path.join(os.homedir(), '.claude-sessoes');
-}
+const SELF = fileURLToPath(import.meta.url);
 
 const stripContent = (a) => ({ type: a.type, kind: a.kind, path: a.path, label: a.label });
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -166,6 +176,8 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
  * @param appCheck  diz se o Claude Desktop está aberto (os testes trocam por uma falsa)
  * @param notifier  mostra a notificação do modo automático
  * @param places    consulta Área de Trabalho, Menu Iniciar e como abrir o app (atalho)
+ * @param watcher   lê, inicia e para a vigia, e o laço dela (os testes trocam por falsos)
+ * @param sleep     espera da vigia (os testes trocam por uma que não espera)
  */
 export function run(
   argv,
@@ -176,7 +188,10 @@ export function run(
     appCheck = desktopAppState,
     notifier = notify,
     places = windowsPlaces,
-    sourceDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
+    sourceDir = path.resolve(path.dirname(SELF), '..'),
+    watcher = REAL_WATCHER,
+    sleep,
+    timing,
     now,
   } = {}
 ) {
@@ -195,7 +210,7 @@ export function run(
 
   if (opts.command === 'atalho') {
     try {
-      return runShortcut(opts, st, { stdout, env, places, sourceDir });
+      return runShortcut(opts, st, { stdout, env, places, sourceDir, watcher });
     } catch (e) {
       if (e instanceof MoveError) {
         stderr.write(`${e.message}\n`);
@@ -205,23 +220,25 @@ export function run(
     }
   }
 
+  const autoDeps = { env, appCheck, notifier, watcher, now };
+  if (opts.command === 'vigiar') {
+    if (opts.background) return runWatcherProcess(opts, { ...autoDeps, sleep, timing });
+    return runWatch(opts, st, { stdout, env, watcher });
+  }
+
+  if (opts.auto) return autoOnce(opts, { ...autoDeps, trigger: 'atalho' });
+
   let snap;
   try {
     const dataDir = findDataDir({ dataDir: opts.dataDir });
     const claudeDir = claudeConfigDir({ claudeDir: opts.claudeDir });
     snap = loadSnapshot({ dataDir, claudeDir });
   } catch (e) {
-    if (opts.auto) {
-      autoLog(env, `Não consegui ler os dados do app: ${e.message.split('\n')[0]}`);
-      return 0;
-    }
     stderr.write(`${e.message}\n`);
     return 2;
   }
 
   const labels = profileLabels(snap, loadAliases());
-
-  if (opts.auto) return runBringAuto(opts, snap, labels, { env, appCheck, notifier, now: now ?? Date.now() });
 
   if (['mover', 'trazer', 'desfazer'].includes(opts.command)) {
     try {
@@ -381,24 +398,90 @@ function readState(file) {
   }
 }
 
+const REAL_WATCHER = {
+  read: readWatcher,
+  start: startWatcher,
+  spawn: spawnWatcher,
+  stop: stopWatcher,
+  loop: watchLoop,
+  anyClaude: anyClaudeProcess,
+  alive: processAlive,
+};
+
 /**
- * O que o atalho roda antes de abrir o app. Nunca devolve erro: o atalho abre o app em seguida
- * de qualquer jeito. Só grava se o app estiver fechado.
+ * Com o atalho instalado, garante que a vigia está rodando.
+ * @returns null sem atalho instalado (ou instalado pela versão sem vigia), true se está rodando ou
+ *          foi iniciada, false se não deu para iniciar
  */
-function runBringAuto(opts, snap, labels, { env, appCheck, notifier, now }) {
+function ensureWatcher(env, watcher) {
+  const record = readInstall(env);
+  if (!record?.script) return null;
+  try {
+    if (watcher.read(env).running) return true;
+    return watcher.start({ shortcut: record.watcherShortcut, node: record.node, script: record.script });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Lê os dados do app e roda a arrumação automática uma vez. É o que o atalho roda antes de abrir o
+ * app (trigger 'atalho') e o que a vigia roda quando você sai do Claude (trigger 'saida').
+ * Nunca devolve erro.
+ */
+function autoOnce(opts, deps) {
+  let snap;
+  let labels;
+  try {
+    const dataDir = findDataDir({ dataDir: opts.dataDir });
+    const claudeDir = claudeConfigDir({ claudeDir: opts.claudeDir });
+    snap = loadSnapshot({ dataDir, claudeDir });
+    labels = profileLabels(snap, loadAliases());
+  } catch (e) {
+    autoLog(deps.env, `${deps.trigger === 'saida' ? 'Ao sair do Claude: ' : ''}Não consegui ler os dados do app: ${e.message.split('\n')[0]}`);
+    return 0;
+  }
+  return runBringAuto(opts, snap, labels, { ...deps, now: deps.now ?? Date.now() });
+}
+
+/**
+ * A arrumação automática. Só grava se o app estiver fechado.
+ * Pelo atalho, também garante a vigia; e só avisa do app aberto quando nada vai trazer as sessões depois.
+ */
+function runBringAuto(opts, snap, labels, { env, appCheck, notifier, watcher = REAL_WATCHER, trigger = 'atalho', now }) {
   const home = toolHome(env);
   const reportPath = path.join(home, 'relatorio.txt');
+  const onQuit = trigger === 'saida';
+  const prefix = onQuit ? 'Ao sair do Claude: ' : '';
   try {
     const app = appCheck();
     if (app.running !== false) {
-      autoLog(env, app.running ? 'O app já estava aberto: nada feito.' : 'Não consegui ver se o app estava aberto: nada feito.');
+      if (onQuit) {
+        autoLog(
+          env,
+          prefix +
+            (app.running
+              ? 'ele abriu de novo antes de dar tempo (atualização?). Nada feito; fica para a próxima vez que você sair.'
+              : 'não consegui ver se o app fechou. Nada feito.')
+        );
+        return 0;
+      }
+      const watching = ensureWatcher(env, watcher);
+      if (app.running) {
+        autoLog(env, watching ? 'O app já estava aberto: a vigia traz as sessões quando você sair do Claude.' : 'O app já estava aberto: nada feito.');
+        if (watching === false) {
+          notifier('Claude: sessões não trazidas', 'O Claude já estava aberto. Saia dele pelo ícone perto do relógio (botão direito, Sair) e abra pelo atalho de novo.');
+        }
+      } else {
+        autoLog(env, 'Não consegui ver se o app estava aberto: nada feito.');
+      }
       return 0;
     }
     const plan = planBring(snap, labels, { to: opts.to, largeMb: opts.largeMb });
     const result = plan.actions.length ? applyActions(plan.actions, { backupRoot: path.join(home, 'copias'), meta: { ...bringMeta(plan, snap), automatic: true }, now }) : null;
 
     const report = [
-      `claude-sessoes, arrumação automática de ${fmtDate(now)}`,
+      `claude-sessoes, arrumação automática de ${fmtDate(now)} (${onQuit ? 'ao sair do Claude' : 'pelo atalho'})`,
       '',
       renderBringPlan(plan, labels, makeStyle(false)),
       '',
@@ -420,11 +503,12 @@ function runBringAuto(opts, snap, labels, { env, appCheck, notifier, now }) {
     if (plan.brought.length) parts.push(`${plural(plan.brought.length, 'sessão trazida', 'sessões trazidas')} de outras contas.`);
     if (plan.archivedOnly.length) parts.push(`${plural(plan.archivedOnly.length, 'conversa arquivada', 'conversas arquivadas')} nas outras contas.`);
     if (fresh.length) parts.push(`${plural(fresh.length, 'sessão precisa', 'sessões precisam')} de você.`);
-    autoLog(env, `Conta ${target}: ${plan.brought.length} trazidas, ${plan.archivedOnly.length} só arquivadas, ${attention.length} precisam de atenção.${result ? ` Operação ${result.id}.` : ''}`);
+    autoLog(env, `${prefix}Conta ${target}: ${plan.brought.length} trazidas, ${plan.archivedOnly.length} só arquivadas, ${attention.length} precisam de atenção.${result ? ` Operação ${result.id}.` : ''}`);
     if (parts.length) notifier(`Claude: sessões em ${target}`, `${parts.join(' ')} Detalhes: ${reportPath}`);
+    if (!onQuit) ensureWatcher(env, watcher);
     return 0;
   } catch (e) {
-    autoLog(env, `Falhou: ${e.message.replace(/\s+/g, ' ')}`);
+    autoLog(env, `${prefix}Falhou: ${e.message.replace(/\s+/g, ' ')}`);
     try {
       notifier('Claude: arrumação das sessões falhou', `Nada foi alterado ou foi revertido. Veja ${path.join(home, 'automatico.log')}`);
     } catch {
@@ -434,18 +518,123 @@ function runBringAuto(opts, snap, labels, { env, appCheck, notifier, now }) {
   }
 }
 
-function runShortcut(opts, st, { stdout, env, places, sourceDir }) {
+/** "vigiar" sem o processo da vigia: mostra o estado; com --confirmar, inicia ou (--parar) para. */
+function runWatch(opts, st, { stdout, env, watcher }) {
+  const s = watcher.read(env);
+  const describe = (w) => (w.running ? `A vigia está rodando (processo ${w.pid}, desde ${fmtDate(w.startedAt)}).` : 'A vigia não está rodando.');
+
+  if (!opts.confirm) {
+    stdout.write(
+      [
+        st.bold(describe(s)),
+        '',
+        'A vigia espera você sair do Claude Desktop (Sair, no ícone perto do relógio) e então traz para',
+        'a conta em que ele vai abrir as sessões ativas nas outras contas, como "trazer --automatico".',
+        `Log: ${path.join(toolHome(env), 'automatico.log')}`,
+        '',
+        s.running ? `Para parar: claude-sessoes vigiar --confirmar --parar` : `Para iniciar: claude-sessoes vigiar --confirmar`,
+        '',
+      ].join('\n')
+    );
+    return 0;
+  }
+
+  if (opts.stop) {
+    const pid = watcher.stop(env);
+    if (pid) autoLog(env, `Vigia parada (processo ${pid}).`);
+    stdout.write(pid ? `Vigia parada (processo ${pid}).\n` : 'A vigia não estava rodando.\n');
+    return 0;
+  }
+  if (s.running) {
+    stdout.write(describe(s) + '\n');
+    return 0;
+  }
+  if (process.platform !== 'win32') {
+    stdout.write('A vigia só está pronta para Windows por enquanto.\n');
+    return 1;
+  }
+  const ok = watcher.spawn({ script: SELF });
+  stdout.write(ok ? 'Vigia iniciada. Ela traz as sessões quando você sair do Claude Desktop.\n' : 'Não consegui iniciar a vigia.\n');
+  return ok ? 0 : 1;
+}
+
+/**
+ * O processo da vigia (vigiar --confirmar --em-segundo-plano). Fica rodando até alguém parar, outra
+ * vigia assumir ou o atalho ser removido. Devolve uma Promise.
+ */
+async function runWatcherProcess(opts, { env, appCheck, notifier, watcher, now, sleep, timing }) {
+  const me = process.pid;
+  const wait = sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const other = watcher.read(env);
+  if (other.running && other.pid !== me) return 0; // já tem uma rodando
+
+  const startedAt = Date.now();
+  const beat = () => writeText(watcherStatusFile(env), JSON.stringify({ pid: me, startedAt, heartbeatAt: Date.now(), script: SELF }, null, 2) + '\n');
+  beat();
+  // Duas abertas ao mesmo tempo (inicialização e atalho): fica a última que gravou.
+  await wait(1000);
+  if (watcher.read(env).pid !== me) return 0;
+
+  const installedAtStart = Boolean(readInstall(env));
+  autoLog(env, `Vigia iniciada (processo ${me}).`);
+  const timer = setInterval(() => {
+    try {
+      beat();
+    } catch {
+      // tenta de novo no próximo
+    }
+  }, HEARTBEAT_MS);
+  timer.unref?.();
+
+  let stop = false;
+  let lastCheck = 0;
+  const stopped = () => {
+    if (stop) return true;
+    const t = Date.now();
+    if (t - lastCheck < 30000) return false;
+    lastCheck = t;
+    const s = watcher.read(env);
+    if (s.pid !== undefined && s.pid !== me) {
+      stop = true;
+      autoLog(env, `Vigia ${me} encerrada: outra vigia assumiu.`);
+    } else if (installedAtStart && !readInstall(env)) {
+      stop = true;
+      autoLog(env, `Vigia ${me} encerrada: o atalho foi removido.`);
+    }
+    return stop;
+  };
+
+  try {
+    await watcher.loop({
+      appState: appCheck,
+      alive: watcher.alive,
+      anyClaude: () => watcher.anyClaude({ env }),
+      onQuit: () => autoOnce(opts, { env, appCheck, notifier, watcher, now, trigger: 'saida' }),
+      stopped,
+      sleep: wait,
+      timing,
+    });
+  } finally {
+    clearInterval(timer);
+  }
+  return 0;
+}
+
+function runShortcut(opts, st, { stdout, env, places, sourceDir, watcher }) {
   if (opts.remove) {
     const record = readInstall(env);
     if (!record) {
       stdout.write('O atalho não está instalado.\n');
       return 0;
     }
-    stdout.write(st.bold('Remover o atalho') + '\n' + record.shortcuts.map((p) => `  ${p}`).join('\n') + `\n  ${record.appDir}\n`);
+    const items = [...(record.shortcuts || []), ...(record.pinned || []), ...(record.watcherShortcut ? [record.watcherShortcut] : []), record.appDir];
+    stdout.write(st.bold('Remover o atalho e a vigia') + '\n' + items.map((p) => `  ${p}`).join('\n') + '\n');
     if (!opts.confirm) {
       stdout.write('\n' + st.dim('Simulação: nada foi alterado.') + `\nPara remover, rode de novo com ${st.bold('--confirmar')}.\n`);
       return 0;
     }
+    const stoppedPid = watcher.stop(env);
+    if (stoppedPid) autoLog(env, `Vigia parada (processo ${stoppedPid}): atalho removido.`);
     applyUninstall(record, env);
     stdout.write(st.green(st.bold('Removido.')) + ' As cópias de segurança e o relatório continuam em ' + toolHome(env) + '\n');
     return 0;
@@ -454,17 +643,24 @@ function runShortcut(opts, st, { stdout, env, places, sourceDir }) {
   const plan = planInstall({ env, sourceDir, startup: opts.startup, places: places({ env }) });
   stdout.write(
     [
-      st.bold('Atalho "Claude com sessões"'),
+      st.bold('Atalho "Claude com sessões" e vigia'),
       `  Copia a ferramenta para ${plan.appDir}`,
       '  (assim o atalho continua funcionando mesmo se esta pasta sumir)',
       '  Cria o atalho em:',
       ...plan.shortcuts.map((p) => `    ${p}`),
+      ...(plan.pinned.length ? ['  Atualiza o atalho fixado na barra de tarefas:', ...plan.pinned.map((p) => `    ${p}`)] : []),
+      ...(plan.watcherShortcut ? ['  Põe a vigia na inicialização do Windows:', `    ${plan.watcherShortcut}`] : []),
+      ...(plan.legacyApp ? ['  Tira a cópia da versão anterior:', `    ${plan.legacyApp}`] : []),
+      '',
+      'Ao sair do Claude Desktop (Sair, no ícone perto do relógio), a vigia:',
+      '  traz para a conta em que ele vai abrir as sessões ativas nas outras contas e arquiva lá',
+      '  (o mesmo que "trazer --confirmar"), com cópia de segurança, e mostra uma notificação se fez algo.',
+      '  Depois disso, abrir o Claude de qualquer jeito já mostra as sessões.',
       '',
       'Ao abrir pelo atalho:',
-      '  1. Se o Claude Desktop estiver fechado, traz para a conta em que ele vai abrir as sessões ativas',
-      '     nas outras contas e arquiva lá (o mesmo que "trazer --confirmar"), com cópia de segurança.',
+      '  1. Se o Claude Desktop estiver fechado, faz a mesma arrumação.',
       '  2. Abre o Claude Desktop, mesmo que o passo 1 falhe.',
-      '  3. Se fez algo ou achou algo que precisa de você, mostra uma notificação.',
+      '  3. Se a vigia parou, inicia de novo.',
       st.dim(`  Node usado: ${plan.node}`),
     ].join('\n') + '\n'
   );
@@ -472,23 +668,44 @@ function runShortcut(opts, st, { stdout, env, places, sourceDir }) {
     stdout.write('\n' + st.dim('Simulação: nada foi alterado.') + `\nPara instalar, rode de novo com ${st.bold('--confirmar')}.\n`);
     return 0;
   }
-  applyInstall(plan, { env });
+  // A vigia antiga roda o código antigo e pode estar usando a cópia que vai ser trocada: para antes
+  // e inicia de novo depois, pelo atalho da inicialização.
+  const stoppedPid = watcher.stop(env);
+  if (stoppedPid) autoLog(env, `Vigia parada (processo ${stoppedPid}) para atualizar.`);
+  const record = applyInstall(plan, { env });
+  const started = watcher.start({ shortcut: record.watcherShortcut, node: record.node, script: record.script });
+
   stdout.write(
     '\n' +
       st.green(st.bold('Instalado.')) +
-      ' Abra o Claude sempre por esse atalho. Se trocar de conta dentro do app, feche e abra pelo atalho de novo para as sessões virem junto.\n'
+      (started ? ' A vigia está iniciando.' : ' Não consegui iniciar a vigia agora; ela inicia quando você entrar no Windows ou abrir pelo atalho.') +
+      '\n' +
+      (plan.legacyApp && !record.legacyRemoved ? st.dim(`Não consegui tirar a cópia antiga em ${plan.legacyApp}; ela só fica sobrando.`) + '\n' : '') +
+      'Para as sessões virem para a conta em que você está, saia do Claude pelo ícone perto do relógio (Sair).\n'
   );
   return 0;
 }
 
 // Executa só quando chamado direto (os testes importam run/parseArgs).
-const self = fileURLToPath(import.meta.url);
 let invoked = process.argv[1];
 try {
   invoked = realpathSync(invoked);
 } catch {
   // mantém como veio
 }
-if (invoked && realpathSync(self) === invoked) {
-  process.exitCode = run(process.argv.slice(2));
+if (invoked && realpathSync(SELF) === invoked) {
+  const result = run(process.argv.slice(2));
+  if (result && typeof result.then === 'function') {
+    result.then(
+      (code) => {
+        process.exitCode = code;
+      },
+      (e) => {
+        process.stderr.write(`${e?.stack ?? e}\n`);
+        process.exitCode = 2;
+      }
+    );
+  } else {
+    process.exitCode = result;
+  }
 }

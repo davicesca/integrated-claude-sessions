@@ -1,10 +1,10 @@
 # claude-sessoes
 
-Diagnóstico das sessões do Claude Desktop (aba Code) quando você usa mais de uma conta no mesmo computador, comandos para levar sessões de uma conta para outra e um atalho que faz isso sozinho toda vez que você abre o app.
+Diagnóstico das sessões do Claude Desktop (aba Code) quando você usa mais de uma conta no mesmo computador, comandos para levar sessões de uma conta para outra e uma vigia que faz isso sozinha toda vez que você sai do app.
 
 > Projeto independente, sem ligação com a Anthropic. Ele mexe em arquivos internos do Claude Desktop, que não são documentados e podem mudar a qualquer atualização. Toda mudança guarda uma cópia de segurança antes, mas use por sua conta.
 
-`diagnostico`, `contas` e `listar` só leem. `mover`, `trazer`, `desfazer` e `atalho` só gravam com `--confirmar` (ou `trazer --automatico`, que é o que o atalho roda); sem isso, mostram o que fariam. Os testes garantem as duas coisas: rodam os comandos sem `--confirmar` sobre dados falsos e conferem que nenhum arquivo mudou, e recusam APIs de escrita fora de `src/apply.js` (dados do app, relatório) e `src/install.js` (atalho).
+`diagnostico`, `contas` e `listar` só leem. `mover`, `trazer`, `desfazer`, `atalho` e `vigiar` só gravam com `--confirmar` (ou `trazer --automatico`, que é o que o atalho roda); sem isso, mostram o que fariam. Os testes garantem as duas coisas: rodam os comandos sem `--confirmar` sobre dados falsos e conferem que nenhum arquivo mudou, e recusam APIs de escrita fora de `src/apply.js` (dados do app, relatório, estado da vigia) e `src/install.js` (atalhos).
 
 ## Como usar
 
@@ -28,7 +28,9 @@ node bin\claude-sessoes.js mover 3f9c2a1b --para 1a2 --confirmar
 node bin\claude-sessoes.js trazer                                 # tudo para a conta em que o app vai abrir
 node bin\claude-sessoes.js desfazer                               # lista o que foi feito
 node bin\claude-sessoes.js desfazer ultimo --confirmar
-node bin\claude-sessoes.js atalho --confirmar                     # instala o atalho "Claude com sessões"
+node bin\claude-sessoes.js atalho --confirmar                     # instala o atalho "Claude com sessões" e a vigia
+node bin\claude-sessoes.js vigiar                                 # a vigia está rodando?
+node bin\claude-sessoes.js vigiar --confirmar --parar             # para a vigia
 ```
 
 Para ter o comando `claude-sessoes` no terminal: `npm link` dentro desta pasta.
@@ -78,24 +80,37 @@ Para cada conversa ativa em outra conta:
 
 Tudo vira uma operação só, com uma cópia de segurança: `desfazer ultimo --confirmar` volta tudo.
 
-## Atalho: fazer isso sozinho ao abrir o app
+## Vigia e atalho: fazer isso sozinho
 
-`atalho --confirmar` instala um atalho "Claude com sessões" no Menu Iniciar e na Área de Trabalho (`--inicializacao` também põe na inicialização do Windows). Abrindo o Claude por ele:
+`atalho --confirmar` instala duas coisas:
 
-1. Se o Claude Desktop estiver fechado, roda `trazer --automatico`: o mesmo que `trazer --confirmar`, sem perguntar. Se estiver aberto, não mexe em nada.
-2. Abre o Claude Desktop, mesmo que o passo 1 falhe.
-3. Se trouxe ou arquivou algo, ou achou algo novo que precisa de você, mostra uma notificação do Windows. O que precisa de você só é avisado uma vez.
+- **A vigia**, na inicialização do Windows (`Claude com sessões - vigia`), e já a deixa rodando. Ela espera você sair do Claude Desktop (botão direito no ícone perto do relógio, **Sair**). Quando o app fecha por inteiro, ela roda `trazer --automatico`: o mesmo que `trazer --confirmar`, sem perguntar. Depois disso, abrir o Claude de qualquer jeito, pelo ícone normal inclusive, já mostra as sessões.
+- **O atalho "Claude com sessões"**, no Menu Iniciar e na Área de Trabalho (`--inicializacao` também põe na inicialização do Windows). Se você fixou o atalho antigo na barra de tarefas, ele é atualizado também. Abrindo o Claude por ele:
+  1. Se o Claude Desktop estiver fechado, faz a mesma arrumação.
+  2. Abre o Claude Desktop, mesmo que o passo 1 falhe.
+  3. Se a vigia parou, inicia de novo. Se o app já estava aberto e não deu para iniciar a vigia, avisa que é preciso sair pelo ícone perto do relógio.
 
-O resultado da última vez fica em `%USERPROFILE%\.claude-sessoes\relatorio.txt`, e um histórico curto em `automatico.log`, na mesma pasta.
+Fechar a janela no X não fecha o app: ele continua perto do relógio, e nada roda enquanto ele está aberto, porque o app pode regravar os arquivos e desfazer a mudança.
 
-O atalho usa uma cópia da ferramenta em `%LOCALAPPDATA%\claude-sessoes\app`, para continuar funcionando se esta pasta mudar de lugar. Rode `atalho --confirmar` de novo para atualizar a cópia, e `atalho --remover --confirmar` para tirar tudo (as cópias de segurança ficam).
+Se trouxe ou arquivou algo, ou achou algo novo que precisa de você, mostra uma notificação do Windows. O que precisa de você só é avisado uma vez. O resultado da última vez fica em `%USERPROFILE%\.claude-sessoes\relatorio.txt`, e um histórico curto em `automatico.log`, na mesma pasta. `vigiar` diz se a vigia está rodando.
 
-Limites do atalho:
+A ferramenta é copiada para `%USERPROFILE%\.claude-sessoes\app`, para continuar funcionando se esta pasta mudar de lugar. Rode `atalho --confirmar` de novo para atualizar a cópia (a vigia reinicia com o código novo), e `atalho --remover --confirmar` para tirar tudo (as cópias de segurança ficam).
 
-- Ele só sabe em qual conta o app vai abrir (a última usada). Se você trocar de conta dentro do app, feche o app e abra pelo atalho de novo para as sessões virem junto.
-- O app demora uns 3 a 4 segundos a mais para abrir, o tempo de verificar se ele já está aberto e mover as sessões.
-- Se o app abrir de outro jeito (pelo ícone normal, ou sozinho com o Windows), nada roda.
-- O ícone do atalho vem da pasta da versão instalada do app. Depois de uma atualização do Claude Desktop ele pode ficar em branco; o atalho continua funcionando, e `atalho --confirmar` de novo corrige o ícone.
+Por que não em `AppData`: o Claude Desktop da Microsoft Store é um app empacotado. O que um programa rodando dentro dele (o terminal do app, uma sessão do Claude Code) cria direto em `%LOCALAPPDATA%` vai para uma pasta privada do app, `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Local`, que nada fora dele enxerga. A versão anterior instalava em `%LOCALAPPDATA%\claude-sessoes`: instalada de dentro do app, o atalho não achava a ferramenta e falhava sem mostrar erro. O perfil do usuário, o Menu Iniciar e a barra de tarefas não têm esse desvio. Pelo mesmo motivo, a vigia é iniciada pelo Explorer, pelo atalho da inicialização: assim ela roda fora do app mesmo quando quem pede está dentro dele. `atalho --confirmar` tira a cópia antiga de `%LOCALAPPDATA%\claude-sessoes`.
+
+Como a vigia funciona:
+
+- Com o app aberto, ela só confere a cada 2 segundos se o processo principal dele ainda existe, sem abrir outro programa.
+- Quando ele some, espera os processos auxiliares fecharem e mais 5 segundos. Se o app abrir de novo nesse tempo (uma atualização, por exemplo), não mexe; fica para a próxima vez que você sair.
+- Com o app fechado, procura um `claude.exe` a cada 30 segundos (`tasklist`), e só então confere se é o app.
+- Ela grava que está viva em `%USERPROFILE%\.claude-sessoes\vigia.json` a cada 2 minutos. Sem sinal por 5 minutos, conta como parada, e o atalho inicia outra.
+
+Limites:
+
+- Só sabe em qual conta o app vai abrir (a última usada). As sessões vão para a conta em que você estava ao sair. Se você trocar de conta dentro do app, elas vêm na próxima vez que você sair.
+- Se o Windows desligar com o app aberto, a vigia não vê o app fechar. As sessões vêm na próxima vez que você sair do app, ou ao abrir pelo atalho.
+- Abrindo pelo atalho, o app demora uns 3 a 4 segundos a mais para abrir, o tempo de verificar se ele já está aberto e mover as sessões.
+- O ícone dos atalhos vem da pasta da versão instalada do app. Depois de uma atualização do Claude Desktop ele pode ficar em branco; o atalho continua funcionando, e `atalho --confirmar` de novo corrige o ícone.
 
 ## Onde o app guarda as sessões
 
@@ -132,7 +147,7 @@ A importação do app ("Resume deep link: importing CLI session") cria um regist
 - O limite de 4 MB vem dos avisos que o app registrou no log (`Large session imported: 4.5MB…`), não de um valor oficial.
 - Os campos que `mover` tira da cópia foram escolhidos olhando os registros reais: os que guardam ids da conta, do Remote Control, dos conectores ou dos ambientes salvos por conta. Uma versão nova do app pode criar outros.
 - A verificação do app aberto procura o processo do Claude Desktop (no Windows, o `claude.exe` da instalação do app ou com `--type=`). O Claude Code do terminal não conta.
-- `mover`, `trazer` e o atalho ainda não foram usados de verdade nos dados reais, só em simulação e nos testes com dados falsos.
+- `trazer --automatico`, pelo atalho, já rodou uma vez nos dados reais (34 sessões trazidas, 12 cópias arquivadas). `mover` e a vigia ainda não, só em simulação e nos testes com dados falsos.
 - Testado só no Windows 11, com o Claude Desktop da Microsoft Store. A instalação pelo site e os caminhos e a verificação do app no macOS e no Linux estão previstos, mas não foram verificados.
 
 ## Enxugar conversas grandes (pausado)
@@ -161,7 +176,7 @@ Quase todas aparecem na [issue oficial](https://github.com/anthropics/claude-cod
 
 O que este projeto faz diferente:
 
-- **Um atalho em vez de uma interface:** nenhuma das outras roda antes de o app abrir. Você abre o Claude pelo atalho e as sessões já estão lá, sem programa rodando em segundo plano e sem mexer nos arquivos com o app aberto.
+- **Ao sair do app, nunca com ele aberto:** a vigia espera o Claude Desktop fechar por inteiro e só então move as sessões. Quem roda em segundo plano nas outras (ccdejavu, o modo automático do Cloader) mexe com o app aberto.
 - **Move em vez de copiar, no Windows:** a cópia na conta de origem é arquivada. Assim só uma conta continua a conversa, que é um arquivo só para todas. Entre as outras, só o claude-transplant faz isso, e ele é só para macOS.
 - **Microsoft Store:** funciona com o Claude Desktop instalado pela loja.
 - **Sessões apagadas:** respeita a exclusão comparando a data dela com o último uso.

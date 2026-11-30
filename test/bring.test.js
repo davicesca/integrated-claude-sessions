@@ -7,8 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { buildFixture, contents, fingerprint, A, B, S, id } from './fixture.js';
 import { run, parseArgs } from '../bin/claude-sessoes.js';
 import { projectDirName } from '../src/paths.js';
-import { planInstall, applyInstall, applyUninstall, SHORTCUT_NAME } from '../src/install.js';
+import { planInstall, applyInstall, applyUninstall, readInstall, SHORTCUT_NAME, WATCHER_SHORTCUT_NAME } from '../src/install.js';
 import { runPowerShell } from '../src/app.js';
+import { readWatcher } from '../src/watch.js';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dirOf = (fx, p) => path.join(fx.dataDir, 'claude-code-sessions', p.account, p.org);
@@ -191,52 +192,245 @@ test('--automatico só vale para trazer', () => {
   assert.equal(parseArgs(['atalho', '--inicializacao', '--confirmar']).startup, true);
 });
 
+test('--parar e --em-segundo-plano só valem para vigiar', () => {
+  assert.throws(() => parseArgs(['trazer', '--parar']), /só valem para "vigiar"/);
+  assert.throws(() => parseArgs(['atalho', '--em-segundo-plano']), /só valem para "vigiar"/);
+  const o = parseArgs(['vigiar', '--confirmar', '--parar']);
+  assert.equal(o.command, 'vigiar');
+  assert.equal(o.stop, true);
+});
+
+// Vigia falsa: diz se está rodando e anota os pedidos para iniciar. Nunca abre processo.
+function fakeWatcher({ running = false, startOk = true, loop } = {}) {
+  const starts = [];
+  return {
+    starts,
+    read: (env) => (running ? { running: true, pid: 1, startedAt: 1 } : readWatcher(env)),
+    start: (o) => {
+      starts.push(o);
+      return startOk;
+    },
+    spawn: () => true,
+    stop: () => null,
+    loop: loop ?? (async () => {}),
+    anyClaude: () => false,
+    alive: () => false,
+  };
+}
+
+const writeRecord = (fx) =>
+  fs.writeFileSync(path.join(toolDir(fx), 'instalacao.json'), JSON.stringify({ script: 'x\\claude-sessoes.js', node: 'node.exe', watcherShortcut: 'vigia.lnk' }));
+
+function cliW(fx, args, { app = { running: false }, notes = [], watcher }) {
+  const stdout = capture();
+  const stderr = capture();
+  const code = run([...args, '--dados', fx.dataDir, '--claude', fx.claudeDir], {
+    stdout,
+    stderr,
+    env: { CLAUDE_SESSOES_DIR: toolDir(fx) },
+    appCheck: typeof app === 'function' ? app : () => app,
+    notifier: (title, body) => notes.push({ title, body }),
+    watcher,
+    sleep: async () => {},
+  });
+  return { code, out: stdout.text, err: stderr.text };
+}
+
 test(
-  'atalho: simulação não cria nada',
+  'pelo atalho com o app aberto: com a vigia rodando só registra; parada, inicia; se não der, avisa',
   withFixture((fx) => {
-    const local = path.join(fx.root, 'LocalAppData');
-    const places = () => ({ aumid: 'Claude_teste!Claude', appInstall: null, desktop: path.join(fx.root, 'Desktop'), programs: path.join(fx.root, 'Programs'), startup: path.join(fx.root, 'Startup') });
-    const stdout = capture();
-    const code = run(['atalho', '--inicializacao'], { stdout, stderr: capture(), env: { LOCALAPPDATA: local, SystemRoot: process.env.SystemRoot }, places });
-    assert.equal(code, process.platform === 'win32' ? 0 : 1);
-    if (process.platform === 'win32') {
-      assert.match(stdout.text, /Claude com sessões/);
-      assert.match(stdout.text, /Startup/);
-    }
-    assert.ok(!fs.existsSync(local));
+    fs.mkdirSync(toolDir(fx), { recursive: true });
+    writeRecord(fx);
+    const before = fingerprint(sessionsDir(fx));
+    const open = { running: true, mainPid: 10 };
+    const log = () => fs.readFileSync(path.join(toolDir(fx), 'automatico.log'), 'utf8');
+
+    let notes = [];
+    let w = fakeWatcher({ running: true });
+    assert.equal(cliW(fx, ['trazer', '--automatico'], { app: open, notes, watcher: w }).code, 0);
+    assert.deepEqual(w.starts, []);
+    assert.deepEqual(notes, []);
+    assert.match(log(), /a vigia traz as sessões quando você sair/);
+
+    w = fakeWatcher({ running: false });
+    assert.equal(cliW(fx, ['trazer', '--automatico'], { app: open, notes, watcher: w }).code, 0);
+    assert.deepEqual(w.starts, [{ shortcut: 'vigia.lnk', node: 'node.exe', script: 'x\\claude-sessoes.js' }]);
+    assert.deepEqual(notes, []);
+
+    w = fakeWatcher({ running: false, startOk: false });
+    assert.equal(cliW(fx, ['trazer', '--automatico'], { app: open, notes, watcher: w }).code, 0);
+    assert.equal(notes.length, 1);
+    assert.match(notes[0].title, /não trazidas/);
+    assert.match(notes[0].body, /Sair/);
+
+    assert.deepEqual(fingerprint(sessionsDir(fx)), before);
   })
 );
 
 test(
-  'atalho: instala a cópia e os atalhos, e remove',
+  'pelo atalho com o app fechado: aplica e garante a vigia',
+  withFixture((fx) => {
+    fs.mkdirSync(toolDir(fx), { recursive: true });
+    writeRecord(fx);
+    const w = fakeWatcher({ running: false });
+    assert.equal(cliW(fx, ['trazer', '--automatico'], { watcher: w }).code, 0);
+    assert.ok(fs.existsSync(path.join(dirOf(fx, A), `local_${X.onlyB}.json`)));
+    assert.equal(w.starts.length, 1);
+    assert.match(fs.readFileSync(path.join(toolDir(fx), 'relatorio.txt'), 'utf8'), /\(pelo atalho\)/);
+  })
+);
+
+test('vigia: ao sair do Claude traz as sessões; se o app reabriu antes, não mexe', async () => {
+  const fx = buildFixture();
+  addScenarios(fx);
+  try {
+    const log = () => fs.readFileSync(path.join(toolDir(fx), 'automatico.log'), 'utf8');
+    const quitOnce = async ({ onQuit }) => {
+      await onQuit();
+    };
+
+    // reabriu antes de dar tempo: nada muda
+    const before = fingerprint(sessionsDir(fx));
+    let r = cliW(fx, ['vigiar', '--confirmar', '--em-segundo-plano'], { app: { running: true, mainPid: 20 }, watcher: fakeWatcher({ loop: quitOnce }) });
+    assert.equal(await r.code, 0);
+    assert.deepEqual(fingerprint(sessionsDir(fx)), before);
+    assert.match(log(), /Vigia iniciada \(processo \d+\)/);
+    assert.match(log(), /Ao sair do Claude: ele abriu de novo/);
+
+    // fechou de verdade: traz
+    const notes = [];
+    r = cliW(fx, ['vigiar', '--confirmar', '--em-segundo-plano'], { app: { running: false }, notes, watcher: fakeWatcher({ loop: quitOnce }) });
+    assert.equal(await r.code, 0);
+    assert.ok(fs.existsSync(path.join(dirOf(fx, A), `local_${X.onlyB}.json`)));
+    assert.match(log(), /Ao sair do Claude: Conta aaaaaaaa/);
+    assert.match(fs.readFileSync(path.join(toolDir(fx), 'relatorio.txt'), 'utf8'), /\(ao sair do Claude\)/);
+    assert.equal(notes.length, 1);
+    const status = readJson(path.join(toolDir(fx), 'vigia.json'));
+    assert.equal(status.pid, process.pid);
+    assert.equal(typeof status.heartbeatAt, 'number');
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test(
+  'vigiar sem --confirmar só mostra o estado',
+  withFixture((fx) => {
+    const before = fingerprint(fx.root);
+    const r = cliW(fx, ['vigiar'], { watcher: fakeWatcher() });
+    assert.equal(r.code, 0);
+    assert.match(r.out, /não está rodando/);
+    assert.match(r.out, /vigiar --confirmar/);
+    assert.deepEqual(fingerprint(fx.root), before);
+  })
+);
+
+const placesIn = (fx) => ({
+  aumid: 'Claude_teste!Claude',
+  appInstall: null,
+  desktop: path.join(fx.root, 'Desktop'),
+  programs: path.join(fx.root, 'Programs'),
+  startup: path.join(fx.root, 'Startup'),
+  taskbar: path.join(fx.root, 'TaskBar'),
+});
+
+test(
+  'atalho: simulação não cria nada',
+  withFixture((fx) => {
+    const local = path.join(fx.root, 'LocalAppData');
+    const home = path.join(fx.root, 'ferramenta');
+    const stdout = capture();
+    const code = run(['atalho', '--inicializacao'], {
+      stdout,
+      stderr: capture(),
+      env: { LOCALAPPDATA: local, CLAUDE_SESSOES_DIR: home, SystemRoot: process.env.SystemRoot },
+      places: () => placesIn(fx),
+      watcher: fakeWatcher(),
+    });
+    assert.equal(code, process.platform === 'win32' ? 0 : 1);
+    if (process.platform === 'win32') {
+      assert.match(stdout.text, /Claude com sessões/);
+      assert.match(stdout.text, /Startup/);
+      assert.match(stdout.text, /vigia na inicialização/);
+      assert.ok(stdout.text.includes(path.join(home, 'app')));
+    }
+    assert.ok(!fs.existsSync(local));
+    assert.ok(!fs.existsSync(home));
+  })
+);
+
+const readLnk = (lnk) => {
+  const r = runPowerShell(`$s = (New-Object -ComObject WScript.Shell).CreateShortcut('${lnk.replace(/'/g, "''")}'); $s.TargetPath; $s.Arguments; 'pasta=' + $s.WorkingDirectory`);
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout;
+};
+
+test(
+  'atalho: instala fora de AppData com a vigia, atualiza o fixado, tira a versão anterior e remove',
   { skip: process.platform !== 'win32' && 'só no Windows' },
   withFixture((fx) => {
-    const env = { LOCALAPPDATA: path.join(fx.root, 'LocalAppData'), SystemRoot: process.env.SystemRoot };
-    const places = { aumid: 'Claude_teste!Claude', appInstall: null, desktop: path.join(fx.root, 'Desktop'), programs: path.join(fx.root, 'Programs'), startup: path.join(fx.root, 'Startup') };
-    for (const d of [places.desktop, places.programs, places.startup]) fs.mkdirSync(d, { recursive: true });
+    const local = path.join(fx.root, 'LocalAppData');
+    const home = path.join(fx.root, 'ferramenta');
+    const env = { LOCALAPPDATA: local, CLAUDE_SESSOES_DIR: home, SystemRoot: process.env.SystemRoot };
+    const places = placesIn(fx);
+    for (const d of [places.desktop, places.programs, places.startup, places.taskbar]) fs.mkdirSync(d, { recursive: true });
+
+    // a versão anterior: cópia em %LOCALAPPDATA%\claude-sessoes e um atalho fixado na barra de tarefas
+    const legacyApp = path.join(local, 'claude-sessoes', 'app');
+    fs.mkdirSync(path.join(legacyApp, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(legacyApp, 'package.json'), JSON.stringify({ name: 'claude-sessoes' }));
+    fs.writeFileSync(path.join(local, 'claude-sessoes', 'instalacao.json'), '{}');
+    const pinned = path.join(places.taskbar, SHORTCUT_NAME);
+    const mk = runPowerShell(`$s = (New-Object -ComObject WScript.Shell).CreateShortcut('${pinned.replace(/'/g, "''")}'); $s.TargetPath = 'C:\\Windows\\notepad.exe'; $s.Save()`);
+    assert.equal(mk.status, 0, mk.stderr);
+
     const plan = planInstall({ env, platform: 'win32', sourceDir: projectRoot, startup: false, places });
+    assert.equal(plan.appDir, path.join(home, 'app'));
     const record = applyInstall(plan, { env });
 
     assert.ok(fs.existsSync(path.join(plan.appDir, 'bin', 'claude-sessoes.js')));
-    assert.ok(fs.existsSync(path.join(plan.appDir, 'src', 'bring.js')));
+    assert.ok(fs.existsSync(path.join(plan.appDir, 'src', 'watch.js')));
     assert.ok(!fs.existsSync(path.join(plan.appDir, 'test')));
     assert.deepEqual(record.shortcuts.sort(), [path.join(places.desktop, SHORTCUT_NAME), path.join(places.programs, SHORTCUT_NAME)].sort());
     assert.ok(!fs.existsSync(path.join(places.startup, SHORTCUT_NAME)));
+    assert.equal(record.watcherShortcut, path.join(places.startup, WATCHER_SHORTCUT_NAME));
+    assert.deepEqual(record.pinned, [pinned]);
+    assert.equal(record.legacyRemoved, true);
+    assert.ok(!fs.existsSync(path.join(local, 'claude-sessoes')));
+    assert.equal(readInstall(env).script, plan.script);
 
-    // lê o atalho de volta pelo próprio Windows
+    // lê os atalhos de volta pelo próprio Windows
     const lnk = path.join(places.desktop, SHORTCUT_NAME);
-    const r = runPowerShell(`$s = (New-Object -ComObject WScript.Shell).CreateShortcut('${lnk.replace(/'/g, "''")}'); $s.TargetPath; $s.Arguments`);
-    assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /powershell\.exe/i);
-    assert.match(r.stdout, /trazer --automatico; Start-Process 'shell:AppsFolder\\Claude_teste!Claude'/);
+    const opener = readLnk(lnk);
+    assert.match(opener, /powershell\.exe/i);
+    assert.match(opener, /trazer --automatico; Start-Process 'shell:AppsFolder\\Claude_teste!Claude'/);
+    assert.ok(opener.includes(plan.script));
+    assert.match(readLnk(pinned), /trazer --automatico/);
+    const watcherLnk = readLnk(record.watcherShortcut);
+    assert.match(watcherLnk, /claude-sessoes\.js' vigiar --confirmar"/);
+    // fora de "app": não dá para apagar no Windows a pasta em que um processo está
+    for (const out of [opener, watcherLnk]) assert.ok(out.includes(`pasta=${home}`), out);
 
     // o comando do atalho roda de verdade com o Node instalado: só a parte da ferramenta, com dados falsos
-    const installed = spawnSync(process.execPath, [path.join(plan.appDir, 'bin', 'claude-sessoes.js'), 'contas', '--dados', fx.dataDir, '--claude', fx.claudeDir], { encoding: 'utf8' });
+    const installed = spawnSync(process.execPath, [plan.script, 'contas', '--dados', fx.dataDir, '--claude', fx.claudeDir], { encoding: 'utf8' });
     assert.equal(installed.status, 0, installed.stderr);
     assert.match(installed.stdout, /aaaaaaaa/);
 
     applyUninstall(record, env);
-    assert.ok(!fs.existsSync(lnk));
-    assert.ok(!fs.existsSync(plan.appDir));
+    for (const p of [lnk, pinned, record.watcherShortcut, plan.appDir, path.join(home, 'instalacao.json')]) assert.ok(!fs.existsSync(p), p);
+  })
+);
+
+test(
+  'atalho: não apaga uma pasta "app" que não é da ferramenta',
+  { skip: process.platform !== 'win32' && 'só no Windows' },
+  withFixture((fx) => {
+    const home = path.join(fx.root, 'ferramenta');
+    const env = { LOCALAPPDATA: path.join(fx.root, 'LocalAppData'), CLAUDE_SESSOES_DIR: home, SystemRoot: process.env.SystemRoot };
+    fs.mkdirSync(path.join(home, 'app'), { recursive: true });
+    fs.writeFileSync(path.join(home, 'app', 'importante.txt'), 'não apague');
+    const plan = planInstall({ env, platform: 'win32', sourceDir: projectRoot, places: placesIn(fx) });
+    assert.throws(() => applyInstall(plan, { env }), /Pasta inesperada/);
+    assert.ok(fs.existsSync(path.join(home, 'app', 'importante.txt')));
   })
 );

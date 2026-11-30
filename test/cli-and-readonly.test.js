@@ -41,6 +41,7 @@ test('sem --confirmar, nenhum comando altera os arquivos', () => {
     ['desfazer'],
     ['trazer'],
     ['trazer', '--json'],
+    ['vigiar'],
   ];
   for (const args of cmds) runCli(args);
   assert.deepEqual(fingerprint(fx.root), beforeFp);
